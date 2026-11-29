@@ -1,7 +1,7 @@
-:bangbang: : Development has moved to [WoosterTech fork](https://github.com/WoosterTech/YNAmazon/). This repository is no longer maintained.
-
 # YNAmazon
-A program to annotate YNAB transactions with Amazon order info
+A program to annotate YNAB transactions with Amazon order info, and optionally categorize them with AI.
+
+This fork builds on [WoosterTech/YNAmazon](https://github.com/WoosterTech/YNAmazon/), adding Anthropic Claude as an AI provider, AI-suggested categories and splits, date ranges, single-key prompts, processing of approved transactions, and lookups past the end of Amazon's transaction history.
 
 ## Setup/Prerequisites
 1. **YNAB and Amazon Accounts**: Ensure you have active accounts for both YNAB and Amazon.
@@ -18,23 +18,29 @@ A program to annotate YNAB transactions with Amazon order info
 5. **Set Up Environment Variables**:
    - Create a `.env` file to securely store your credentials and configuration:
      1. Make a copy of `.env-template` and rename it to `.env`.
-     2. Add the following variables to the `.env` file:
+     2. Add the following variables to the `.env` file. Only the YNAB and Amazon credentials are required; the rest are shown with their defaults:
         ```plaintext
         YNAB_API_KEY=your-ynab-api-key
         YNAB_BUDGET_ID=your-budget-id
-        YNAB_PAYEE_NAME_TO_BE_PROCESSED="Amazon - Needs Memo"
-        YNAB_PAYEE_NAME_PROCESSING_COMPLETED=Amazon
-        YNAB_USE_MARKDOWN=true/false
-        USE_AI_SUMMARIZATION=true/false
-        USE_AI_CATEGORIZATION=true/false
-        AI_PROVIDER=openai/anthropic
-        OPENAI_API_KEY=your-openai-api-key
-        ANTHROPIC_API_KEY=your-anthropic-api-key
         AMAZON_USER=your-amazon-email
         AMAZON_PASSWORD=your-amazon-password
+
+        YNAB_PAYEE_NAME_TO_BE_PROCESSED="Amazon - Needs Memo"
+        YNAB_PAYEE_NAME_PROCESSING_COMPLETED=Amazon
+        YNAB_USE_MARKDOWN=false
+        INCLUDE_APPROVED=false
+
+        USE_AI_SUMMARIZATION=false
+        USE_AI_CATEGORIZATION=false
+        AI_PROVIDER=openai          # or anthropic
+        OPENAI_API_KEY=your-openai-api-key
+        OPENAI_MODEL=gpt-4o-mini
+        ANTHROPIC_API_KEY=your-anthropic-api-key
+        ANTHROPIC_MODEL=claude-opus-5-5
         ```
+        Variable names are case-insensitive. The API key for your `AI_PROVIDER` is only required when `USE_AI_SUMMARIZATION` or `USE_AI_CATEGORIZATION` is on.
 6. **Install Dependencies**:
-   - Install `uv` ([instructions](https://github.com/astral-sh/uv?tab=readme-ov-file#installation)) if needed
+   - Install `uv` ([instructions](https://github.com/astral-sh/uv?tab=readme-ov-file#installation)) if needed. The project uses Python 3.12 (see `.python-version`), which `uv` installs for you
    - Run one of the following commands to install the required dependencies:
      ```bash
      # Basic installation (without AI features)
@@ -45,17 +51,24 @@ A program to annotate YNAB transactions with Amazon order info
      ```
 
 ## Use CLI
+Run `yna` to match and update transactions using the settings in `.env`:
 
-[CLI Instructions](/CLI_README.md)
+```bash
+uv run yna
+```
+
+`yna ynamazon [ARGS]` does the same but lets you pass the YNAB and Amazon credentials as arguments instead. `yna print-ynab` and `yna print-amazon` list the transactions each side would use, without changing anything. Every option, including `--since`/`--until`, `--include-approved`, `--needs-category`, `--one-key` and `--force-refresh-amazon`, works with both `yna` and `yna ynamazon`.
+
+See the [CLI reference](/CLI_README.md) for every command and option. It's generated from the code with `scripts/build_cli_docs.sh`.
 
 ## How it works
 This program automates the process of annotating YNAB transactions with detailed Amazon order information. Here's how it works:
 
-1. **Amazon Transactions Retrieval**: The program logs into your Amazon account using the `amazon-orders` library and retrieves your recent order history and transactions. It matches transactions with corresponding orders based on order numbers.
+1. **Amazon Transactions Retrieval**: The program logs into your Amazon account using the `amazon-orders` library and retrieves your recent order history and transactions (by default, the last 31 days of transactions and this year's orders). It matches transactions with corresponding orders based on order numbers. Amazon's transaction history stops after about 100 transactions, so when it doesn't reach back far enough, the orders placed in the gap are looked up one at a time by order number.
 
-2. **YNAB Transactions Retrieval**: It connects to your YNAB account via the YNAB API and identifies transactions with a specific payee name (e.g., "Amazon - Needs Memo") that require annotation.
+2. **YNAB Transactions Retrieval**: It connects to your YNAB account via the YNAB API and identifies unapproved transactions with a specific payee name (e.g., "Amazon - Needs Memo") that require annotation.
 
-3. **Transaction Matching**: The program compares YNAB transactions with Amazon transactions by matching amounts to find corresponding orders.
+3. **Transaction Matching**: The program compares YNAB transactions with Amazon transactions by matching amounts to find corresponding orders. When several Amazon transactions have the same amount, one completed on the YNAB transaction's date is preferred, and each Amazon transaction is only matched once per run. If the dates don't match, you're asked whether to continue with that match.
 
 4. **Memo Annotation**: For each matched transaction, it generates a detailed memo that includes:
    - A note if the transaction does not represent the full order total.
@@ -63,11 +76,11 @@ This program automates the process of annotating YNAB transactions with detailed
    - A link to the Amazon order details.
    - If AI summarization is enabled, it will use OpenAI or Anthropic's Claude to generate a concise summary of the order.
 
-5. **Transaction Update**: The program updates the YNAB transaction with the generated memo and changes its payee to a designated name (e.g., "Amazon") to mark it as processed.
+5. **Transaction Update**: The program shows the memo and asks whether to apply it. If you accept, it updates the YNAB transaction with the memo and changes its payee to a designated name (e.g., "Amazon") to mark it as processed. If [AI categorization](#ai-categorization) is on, the suggested category is asked about next, and both answers are saved in a single update.
 
 6. **Automation**: This process is fully automated, reducing manual effort and ensuring accurate reconciliation of Amazon purchases in your YNAB budget.
 
-The script relies on the `amazon-orders` library for Amazon data and the YNAB API for transaction updates.
+The script relies on the `amazon-orders` library for Amazon data and the YNAB API for transaction updates. Retrieved Amazon transactions are cached for 2 hours, so repeated runs don't log into Amazon again; pass `--force-refresh-amazon` to skip the cache.
 
 There is an important distinction between an Amazon order and an Amazon transaction. When you check out, that is a single order. Often, one order will be fulfilled together, creating a single transaction. However, some orders will generate more than one transaction, which will show up in YNAB separately. This program handles this by adding the same memo to each transaction of that order, which includes a note that the transaction doesn't reflect the entire order.
 
@@ -100,17 +113,20 @@ Pass `--one-key` (with `yna` or `yna ynamazon`) to answer each y/n prompt with a
 
 For a transaction for an order with a single item, the memo format is as minimal as possible, for example:
 ``` plaintext
-60 Gallon Barrel of Maple Syrup
+- 60 Gallon Barrel of Maple Syrup
 https://www.amazon.com/gp/css/summary/edit.html?orderID=123-1234567-7654321
 ```
 
 For orders with more than one item, they are listed in a numbered markdown list:
 ``` plaintext
+**Items**
 1. Dog Costume
 2. Facepaint
 3. Popcorn-shaped Purse
 https://www.amazon.com/gp/css/summary/edit.html?orderID=321-7890123-4567890
 ```
+
+With `YNAB_USE_MARKDOWN=true`, item titles link to their product pages and the order link reads `Order #<number>`, for use with the Toolkit for YNAB markdown features. Memos longer than YNAB's 500-character limit are shortened, keeping the order link.
 
 If AI summarization is enabled, the memo will be a concise summary of the order:
 ``` plaintext
@@ -121,7 +137,7 @@ https://www.amazon.com/gp/css/summary/edit.html?orderID=321-7890123-4567890
 If Amazon splits the order into multiple transactions, this program will detect that and warn you in the memo. In this case, YNAB will label all transactions for that order with the same memo. Unfortunately, it is not possible to easily tell which items belong to what transactions, so you may have to click on the link and figure it out for yourself:
 ``` plaintext
 -This transaction doesn't represent the entire order. The order total is $99.99-
-
+**Items**
 1. Dog Costume
 2. Facepaint
 3. Popcorn-shaped Purse
@@ -163,6 +179,20 @@ Run `yna --needs-category` (or `yna ynamazon --needs-category`) to categorize Am
 - Only considers transactions from the period that Amazon transactions are retrieved for (the last 31 days, plus a few days' margin)
 - Asks the memo question only for transactions still under the "needs memo" payee; the others go straight to the category suggestion
 - Suggests categories even if `USE_AI_CATEGORIZATION` is off, but needs the API key for your `AI_PROVIDER`
+
+## Development
+Install the development and test dependencies, then run the tests and checks:
+
+```bash
+uv sync --group dev --group test --extra ai
+uv run pytest tests
+uv run pre-commit install         # run the checks on each commit
+uv run pre-commit run --all-files # or run them all now
+```
+
+The settings are loaded when the package is imported, so the tests need `YNAB_API_KEY`, `YNAB_BUDGET_ID`, `AMAZON_USER` and `AMAZON_PASSWORD` set, in `.env` or the environment. YNAB, Amazon and the AI providers are mocked, so placeholder values work. The pre-commit hooks run ruff (lint and format), keep `uv.lock` and `requirements.txt` in sync with `pyproject.toml`, and check dependencies with deptry. CI runs lint, the tests with a coverage summary, and the pre-commit hooks on every pull request.
+
+After changing CLI commands or options, regenerate the [CLI reference](/CLI_README.md) with `scripts/build_cli_docs.sh`.
 
 ## Limitations
 This script probably won't be able to handle weird edge cases. The amazon-orders library is only able to handle amazon.com and will not pull data from other countries' amazon sites. Any transactions in the amazon transaction history that don't relate to an amazon.com order will be ignored. As with any tool that relies on web scraping, things can change at any time and it is up to the maintainers of the amazon-orders library to fix things.
