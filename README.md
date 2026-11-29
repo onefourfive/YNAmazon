@@ -5,25 +5,18 @@ A program to annotate YNAB transactions with Amazon order info
 
 ## Setup/Prerequisites
 1. **YNAB and Amazon Accounts**: Ensure you have active accounts for both YNAB and Amazon.
-2. **Create a Renaming Rule in YNAB**:
-   - In YNAB, go to the "Manage Payees" menu.
-   - Create a rule to automatically rename any transactions containing "Amazon" to the payee name you want to use to indicate that the transaction needs to be processed. The default is `"Amazon - Needs Memo"`.
-3. **Create a Processed Payee in YNAB**:
-   - Create a payee in YNAB to indicate that a transaction has already been processed. For example, `"Amazon"`.
-4. **Install Toolkit for YNAB (Optional)**:
+2. **Install Toolkit for YNAB (Optional)**:
    - Install the [Toolkit for YNAB](https://toolkitforynab.com/) browser extension.
    - Enable the following features for the best experience:
      - "Enable Markdown in Memos"
      - "Hyperlinks in the memo field"
-5. **Set Up Environment Variables**:
+3. **Set Up Environment Variables**:
    - Create a `.env` file to securely store your credentials and configuration:
      1. Make a copy of `.env-template` and rename it to `.env`.
      2. Add the following variables to the `.env` file:
         ```plaintext
         YNAB_API_KEY=your-ynab-api-key
         YNAB_BUDGET_ID=your-budget-id
-        YNAB_PAYEE_NAME_TO_BE_PROCESSED="Amazon - Needs Memo"
-        YNAB_PAYEE_NAME_PROCESSING_COMPLETED=Amazon
         YNAB_USE_MARKDOWN=true/false
         USE_AI_SUMMARIZATION=true/false
         USE_AI_CATEGORIZATION=true/false
@@ -53,7 +46,7 @@ This program automates the process of annotating YNAB transactions with detailed
 
 1. **Amazon Transactions Retrieval**: The program logs into your Amazon account using the `amazon-orders` library and retrieves your recent order history and transactions. It matches transactions with corresponding orders based on order numbers.
 
-2. **YNAB Transactions Retrieval**: It connects to your YNAB account via the YNAB API and identifies transactions with a specific payee name (e.g., "Amazon - Needs Memo") that require annotation.
+2. **YNAB Transactions Retrieval**: It connects to your YNAB account via the YNAB API and picks up the unapproved transactions whose bank import string looks like an Amazon order charge (see [Recognizing Amazon charges](#recognizing-amazon-charges)).
 
 3. **Transaction Matching**: The program compares YNAB transactions with Amazon transactions by matching amounts to find corresponding orders.
 
@@ -63,7 +56,7 @@ This program automates the process of annotating YNAB transactions with detailed
    - A link to the Amazon order details.
    - If AI summarization is enabled, it will use OpenAI or Anthropic's Claude to generate a concise summary of the order.
 
-5. **Transaction Update**: The program updates the YNAB transaction with the generated memo and changes its payee to a designated name (e.g., "Amazon") to mark it as processed.
+5. **Transaction Update**: Once you accept the memo (or a category suggestion), the program updates the YNAB transaction and approves it. Approved transactions aren't picked up again, so each charge is only processed once. Declining everything leaves the transaction unapproved for the next run. A memo that's already on a transaction is never replaced.
 
 6. **Automation**: This process is fully automated, reducing manual effort and ensuring accurate reconciliation of Amazon purchases in your YNAB budget.
 
@@ -84,14 +77,19 @@ yna --since 20260101 --until 20260331
 - Dates must be real `YYYYMMDD` dates, can't be in the future or before 1995, and `--since` can't be after `--until`.
 - Ranges longer than 6 months ask for confirmation first, since retrieving that much Amazon history can take a while.
 
-### Including approved transactions
-By default, only unapproved transactions under the "needs memo" payee (`YNAB_PAYEE_NAME_TO_BE_PROCESSED`) are processed, since those are new imports. If you approve transactions in YNAB before their memo is added, pass `--include-approved` (with `yna` or `yna ynamazon`), or set `INCLUDE_APPROVED=true` in your `.env` file, to process approved ones too:
+Without `--since`/`--until`, only YNAB transactions from the period that Amazon transactions are retrieved for (the last 31 days, plus a few days' margin) are processed, since older ones can't be matched.
 
-```bash
-yna --include-approved --since 20260701 --until 20260731
+### Recognizing Amazon charges
+A transaction is treated as an Amazon order charge when its original bank import string (or, for a transaction entered by hand, its payee name) matches one of `AMAZON_IMPORT_PATTERNS` and none of `AMAZON_IMPORT_EXCLUDE_PATTERNS`. Both are case-insensitive regular expressions, set in `.env` as JSON lists. The payee name YNAB shows doesn't matter, so no payee renaming rules are needed.
+
+The defaults match `AMAZON MKTPL*…`, `AMZN Mktp…` and `Amazon.com*…` charges, and exclude Amazon charges that aren't orders in your order history (Prime membership, Prime Video, Amazon Tips, and AWS):
+
+```plaintext
+AMAZON_IMPORT_PATTERNS=["AMAZON MKTPL", "AMZN MKTP", "AMAZON\\.COM", "^AMAZON$"]
+AMAZON_IMPORT_EXCLUDE_PATTERNS=["AMAZON PRIME", "PRIME VIDEO", "AMAZON TIPS", "AMAZON WEB SERVICES", "AWS\\.AMAZON"]
 ```
 
-Without `--since`/`--until`, approved transactions are only considered from the period that Amazon transactions are retrieved for (the last 31 days, plus a few days' margin), since older ones can't be matched. `--needs-category` always includes approved transactions.
+If you approve a charge in YNAB before running the program, it won't be picked up; set it back to unapproved in YNAB to process it.
 
 ### Answering prompts faster
 Pass `--one-key` (with `yna` or `yna ynamazon`) to answer each y/n prompt with a single key press instead of typing `y` or `n` and pressing Enter. Other keys are ignored, and Ctrl-C still stops the program. When input is piped instead of typed, the normal prompts are used.
@@ -151,17 +149,17 @@ When enabled, the program will:
 The program can also suggest a YNAB category for each matched Amazon transaction, based on the items purchased and the categories in your budget. It uses the same `AI_PROVIDER` and API key as AI summarization. To enable it, set `USE_AI_CATEGORIZATION=true` in your `.env` file.
 
 When enabled, after the memo prompt the program will:
-- Skip transactions that already have a category in YNAB
+- Suggest a category for unapproved transactions even when YNAB has filled one in, since YNAB fills in an import's category from the payee's last one. Approved transactions that already have a category are skipped
 - Ask the AI to assign each item in the order to one of your categories, using your category notes as hints
 - Suggest a single category, or a split when the items belong in different categories. Split amounts are calculated from the item prices, so tax and shipping are shared proportionally and the split always adds up to the transaction total
 - Suggest a single category instead of a split when the transaction only covers part of an order, or when item prices aren't available
-- Ask whether to apply the suggestion. The memo and category answers are saved together in one update; accepting only the category leaves the memo and payee unchanged
+- Ask whether to apply the suggestion. The memo and category answers are saved together in one update; accepting only the category leaves the memo unchanged
 
 ### Categorizing transactions that already have a memo
 Run `yna --needs-category` (or `yna ynamazon --needs-category`) to categorize Amazon transactions that are still uncategorized, including ones whose memo was already processed. This mode:
-- Looks at uncategorized transactions for both the "needs memo" payee (`YNAB_PAYEE_NAME_TO_BE_PROCESSED`) and the "processing completed" payee (`YNAB_PAYEE_NAME_PROCESSING_COMPLETED`), whether or not they're approved
+- Looks at uncategorized Amazon charges, whether or not they're approved
 - Only considers transactions from the period that Amazon transactions are retrieved for (the last 31 days, plus a few days' margin)
-- Asks the memo question only for transactions still under the "needs memo" payee; the others go straight to the category suggestion
+- Asks the memo question only for transactions without a memo; the others go straight to the category suggestion
 - Suggests categories even if `USE_AI_CATEGORIZATION` is off, but needs the API key for your `AI_PROVIDER`
 
 ## Limitations
