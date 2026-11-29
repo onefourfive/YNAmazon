@@ -364,7 +364,7 @@ def test_failed_lookup_skips_only_that_order(lookups, today):
     assert transactions[0].order_number == "fine"
 
 
-def test_amazon_transactions_are_joined_to_their_orders(amazon_orders, amazon_transactions):
+def test_amazon_transactions_are_joined_to_their_orders(amazon_orders, amazon_transactions, today):
     order = _order("111", date(2026, 9, 28), grand_total=42.50, item_count=2)
     amazon_orders.return_value.get_orders.return_value = [order]
     amazon_transactions.return_value.get_transactions.return_value = [
