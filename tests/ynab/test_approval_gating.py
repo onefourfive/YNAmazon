@@ -109,7 +109,9 @@ def _detail(txn_id: str, raw: str, var_date: str, **overrides) -> Mock:
     return detail
 
 
-@pytest.mark.parametrize(("uncategorized", "type_"), [(False, "unapproved"), (True, "uncategorized")])
+@pytest.mark.parametrize(
+    ("uncategorized", "type_"), [(False, "unapproved"), (True, "uncategorized")]
+)
 def test_get_ynab_transactions_keeps_amazon_charges(uncategorized, type_):
     details = [
         _detail("newer", "Amazon.com*1G5SJ4WB3", "2026-11-18"),
@@ -170,7 +172,9 @@ def run():
             retriever.return_value.get_amazon_transactions.return_value = [amazon_tran]
             process_transactions(ynab_config=Mock(), budget_id="budget", date_range=date_range)
 
-        return Mock(get_ynab=get_ynab, build_memo=build_memo, confirm=confirm, update=update, ask=ask)
+        return Mock(
+            get_ynab=get_ynab, build_memo=build_memo, confirm=confirm, update=update, ask=ask
+        )
 
     return _run
 
@@ -191,7 +195,9 @@ def test_declined_update_leaves_the_transaction_unapproved(run):
 
 
 def test_existing_memo_is_kept(run):
-    result = run([_ynab_tran(memo="typed in YNAB")], answers=[], categorize={"category_id": "cat-1"})
+    result = run(
+        [_ynab_tran(memo="typed in YNAB")], answers=[], categorize={"category_id": "cat-1"}
+    )
 
     result.build_memo.assert_not_called()
     result.confirm.assert_not_called()
@@ -202,7 +208,9 @@ def test_existing_memo_is_kept(run):
 
 def test_category_filled_in_by_ynab_is_still_suggested(run):
     """YNAB fills in an unapproved import's category from the payee's last one; that's only a guess."""
-    result = run([_ynab_tran(category_id="cat-emory")], answers=[True], categorize={"category_id": "cat-1"})
+    result = run(
+        [_ynab_tran(category_id="cat-emory")], answers=[True], categorize={"category_id": "cat-1"}
+    )
 
     result.ask.assert_called_once()
     assert result.update.call_args.kwargs["category_id"] == "cat-1"
