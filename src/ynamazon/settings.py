@@ -48,13 +48,27 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretApiKey | None = None
     anthropic_model: str = "claude-opus-5-5"
 
-    ynab_payee_name_to_be_processed: str = "Amazon - Needs Memo"
-    ynab_payee_name_processing_completed: str = "Amazon"
+    # A YNAB transaction is an Amazon order charge when its bank import string (or its payee name, for a
+    # transaction entered by hand) matches one of these case-insensitive regexes and none of the exclusions.
+    # Set either one in .env as a JSON list.
+    amazon_import_patterns: list[str] = [
+        r"AMAZON MKTPL",
+        r"AMZN MKTP",
+        r"AMAZON\.COM",
+        r"^AMAZON$",
+    ]
+    # Amazon charges that aren't orders in the order history, so can't be matched
+    amazon_import_exclude_patterns: list[str] = [
+        r"AMAZON PRIME",
+        r"PRIME VIDEO",
+        r"AMAZON TIPS",
+        r"AMAZON WEB SERVICES",
+        r"AWS\.AMAZON",
+    ]
     ynab_use_markdown: bool = False
     use_ai_summarization: bool = False
     use_ai_categorization: bool = False
     suppress_partial_order_warning: bool = False
-    include_approved: bool = False
 
     @model_validator(mode="after")
     def validate_settings(self) -> "Settings":

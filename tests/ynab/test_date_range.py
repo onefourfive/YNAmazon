@@ -8,7 +8,7 @@ import pytest
 from typer.testing import CliRunner
 
 from ynamazon.date_range import DateRange, DateRangeError, months_before, parse_date
-from ynamazon.main import process_transactions
+from ynamazon.main import matchable_since, process_transactions
 from ynamazon.ynab_transactions import TempYnabTransaction, TempYnabTransactions
 
 TODAY = date(2026, 10, 24)
@@ -169,10 +169,7 @@ def test_process_transactions_limits_work_to_range():
         patch("ynamazon.main.update_ynab_transaction") as update,
         patch("ynamazon.main.settings.use_ai_categorization", False),
     ):
-        get_ynab.return_value = (
-            TempYnabTransactions(root=[in_range, after_range]),
-            Mock(id="payee-processed"),
-        )
+        get_ynab.return_value = TempYnabTransactions(root=[in_range, after_range])
         retriever.return_value.get_amazon_transactions.return_value = [too_late, matching]
 
         process_transactions(ynab_config=Mock(), budget_id="budget", date_range=date_range)
@@ -189,16 +186,17 @@ def test_process_transactions_limits_work_to_range():
     assert update.call_args.kwargs["memo"] == f"memo for {id(matching)}"
 
 
-def test_process_transactions_without_range_is_unchanged():
+def test_process_transactions_without_range_uses_the_default_window():
     with (
         patch("ynamazon.main.get_ynab_transactions") as get_ynab,
         patch("ynamazon.main.AmazonTransactionRetriever") as retriever,
     ):
-        get_ynab.return_value = (TempYnabTransactions(root=[]), Mock(id="payee-processed"))
+        get_ynab.return_value = TempYnabTransactions(root=[])
+        retriever.return_value.transaction_days = 31
         retriever.return_value.get_amazon_transactions.return_value = []
         process_transactions(ynab_config=Mock(), budget_id="budget")
 
-    assert get_ynab.call_args.kwargs["since_date"] is None
+    assert get_ynab.call_args.kwargs["since_date"] == matchable_since(31)
     assert "order_years" not in retriever.call_args.kwargs
     assert "transaction_days" not in retriever.call_args.kwargs
 

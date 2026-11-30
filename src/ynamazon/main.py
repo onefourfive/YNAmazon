@@ -17,14 +17,11 @@ from ynamazon.ai_categorization import suggest_categorization
 from ynamazon.ai_clients import ai_api_key_configured
 from ynamazon.confirm import confirm
 from ynamazon.date_range import DEFAULT_RANGE_DAYS, DateRange
-from ynamazon.exceptions import YnabSetupError
 from ynamazon.settings import settings
 from ynamazon.ynab_categories import get_budget_categories, is_uncategorized
 from ynamazon.ynab_memo import process_memo
 from ynamazon.ynab_transactions import default_configuration as ynab_configuration
 from ynamazon.ynab_transactions import (
-    get_uncategorized_ynab_transactions,
-    drop_approved,
     get_ynab_transactions,
     markdown_formatted_link,
     markdown_formatted_title,
@@ -44,8 +41,8 @@ if TYPE_CHECKING:
     from ynamazon.ynab_transactions import TempYnabTransaction
 
 
-# Extra days of YNAB transactions to consider beyond the Amazon transaction window, when the YNAB transactions
-# would otherwise go back further (needs-category mode, or approved transactions included)
+# Extra days of YNAB transactions to consider beyond the Amazon transaction window, when no date range limits
+# the YNAB transactions
 MATCH_WINDOW_BUFFER_DAYS = 7
 
 
@@ -168,19 +165,18 @@ def process_transactions(  # noqa: C901
     force_refresh_amazon: bool = False,
     needs_category: bool = False,
     date_range: DateRange | None = None,
-    include_approved: bool = False,
 ) -> None:
     """Match YNAB transactions to Amazon Transactions and optionally update YNAB Memos.
 
-    With `needs_category`, process uncategorized transactions for both Amazon payees instead, including ones
-    whose memo was already processed, and suggest categories for them. Transactions that still need a memo
-    get the memo prompt too.
+    Unapproved Amazon charges are processed, and accepting any update approves the transaction, so it isn't
+    processed again. A memo that's already there is never replaced.
+
+    With `needs_category`, process uncategorized Amazon charges instead, approved or not, and suggest
+    categories for them. Ones without a memo get the memo prompt too.
 
     With `date_range`, only YNAB transactions dated within it are processed, and Amazon orders and
-    transactions are retrieved to cover it instead of the default window.
-
-    Only unapproved transactions are processed unless `include_approved` is set. `needs_category` always
-    includes approved transactions.
+    transactions are retrieved to cover it instead of the default window. Without it, only YNAB transactions
+    recent enough to match the Amazon transactions are processed.
     """
     amazon_config = amazon_config or AmazonConfig()
     ynab_config = ynab_config or ynab_configuration
@@ -210,70 +206,29 @@ def process_transactions(  # noqa: C901
             latest_date=date_range.latest_amazon_date(),
         )
 
-    # In needs-category mode, only transactions with this payee still need a memo
-    needs_memo_payee_id: str | None = None
     if date_range is not None:
         since_date = date_range.since
-    elif needs_category:
-        since_date = matchable_since(amazon_retriever.transaction_days)
     else:
-        since_date = None
-    try:
-        if needs_category:
-            ynab_trans, amazon_needs_memo_payee, amazon_with_memo_payee = (
-                get_uncategorized_ynab_transactions(
-                    configuration=ynab_config, budget_id=budget_id, since_date=since_date
-                )
-            )
-            needs_memo_payee_id = amazon_needs_memo_payee.id
-        else:
-            ynab_trans, amazon_with_memo_payee = get_ynab_transactions(
-                configuration=ynab_config,
-                budget_id=budget_id,
-                since_date=since_date,
-                # Approved transactions are dropped below, once the ones skipped in a date range can be counted
-                include_approved=True,
-            )
-    except YnabSetupError:
-        console.print("[bold red]No matching Transactions found in YNAB. Exiting.[/]")
-        return
+        since_date = matchable_since(amazon_retriever.transaction_days)
+    ynab_trans = get_ynab_transactions(
+        configuration=ynab_config,
+        budget_id=budget_id,
+        since_date=since_date,
+        uncategorized=needs_category,
+    )
 
     if date_range is not None:
         # YNAB can only filter by start date, so apply the end of the range here
         ynab_trans.filter(lambda t: date_range.contains(t.var_date))
 
-    skipped_approved = 0
-    if not needs_category:
-        # Without a date range, only approved transactions recent enough to be matched are included
-        skipped_approved = drop_approved(
-            ynab_trans,
-            include_approved=include_approved,
-            approved_since=matchable_since(amazon_retriever.transaction_days)
-            if include_approved and date_range is None
-            else None,
-        )
-
-    if date_range is not None:
-        if not ynab_trans:
-            if skipped_approved and not include_approved:
-                console.print(
-                    "[green]No unapproved Amazon transactions to process in YNAB for this date range "
-                    f"({skipped_approved} approved ones skipped). Use --include-approved to include them.[/]"
-                )
-            else:
-                console.print(
-                    "[green]No Amazon transactions to process in YNAB for this date range.[/]"
-                )
-            return
-        console.print(f"[green]{len(ynab_trans)} YNAB transactions in this date range.[/]")
-
-    if needs_category:
-        if not ynab_trans:
-            console.print("[green]No uncategorized Amazon transactions found in YNAB.[/]")
-            return
-        console.print(
-            f"[green]{len(ynab_trans)} uncategorized Amazon transactions found in YNAB.[/]"
-        )
+    kind = "uncategorized" if needs_category else "unapproved"
+    in_range = " for this date range" if date_range is not None else ""
+    if not ynab_trans:
+        console.print(f"[green]No {kind} Amazon transactions to process in YNAB{in_range}.[/]")
+        return
+    console.print(
+        f"[green]{len(ynab_trans)} {kind} Amazon transactions found in YNAB{in_range}.[/]"
+    )
 
     console.print("[cyan]Starting search for Amazon transactions...[/]")
     amazon_trans = amazon_retriever.get_amazon_transactions()
@@ -327,24 +282,29 @@ def process_transactions(  # noqa: C901
                 console.print("[yellow]Skipping this transaction...[/]")
                 continue
 
-        memo_needed = needs_memo_payee_id is None or ynab_tran.payee_id == needs_memo_payee_id
+        # A memo that's already there (from an earlier run, or typed in YNAB) is never replaced
+        memo_needed = not ynab_tran.memo
         if memo_needed:
             memo = build_memo(console, amazon_tran)
         else:
-            console.print("[dim]Memo already processed; only suggesting a category.[/]")
+            console.print(f"[dim]Keeping the existing memo:[/] {ynab_tran.memo}")
 
         update_fields: dict[str, Any] = {}
         if memo_needed:
             update_memo = confirm("[bold cyan]Update YNAB transaction memo?[/]", console=console)
             if update_memo:
-                update_fields.update(memo=memo, payee_id=amazon_with_memo_payee.id)
+                update_fields.update(memo=memo)
             else:
                 console.print("[yellow]Skipping YNAB transaction memo update...[/]\n\n")
                 console.print("[cyan i]Memo Preview[/]:")
                 console.print(str(memo))
 
         if categories is not None:
-            if is_uncategorized(ynab_tran):
+            # YNAB fills in an unapproved import's category from the payee's last one, so until the
+            # transaction is approved its category is only a guess
+            if is_uncategorized(ynab_tran) or not ynab_tran.approved:
+                if not is_uncategorized(ynab_tran):
+                    console.print(f"[dim]YNAB filled in the category {ynab_tran.category_name}.[/]")
                 update_fields.update(
                     ask_for_categorization(
                         console, amazon_tran, ynab_tran, categories, amazon_retriever
@@ -356,9 +316,13 @@ def process_transactions(  # noqa: C901
                 )
 
         if not update_fields:
+            if not ynab_tran.approved:
+                console.print("[yellow]Nothing to update; the transaction stays unapproved.[/]")
             continue
 
-        console.print("[green]Updating YNAB transaction...[/]")
+        # Accepting an update is the review, so approve the transaction; that also keeps it out of later runs
+        update_fields["approved"] = True
+        console.print("[green]Updating and approving YNAB transaction...[/]")
 
         update_ynab_transaction(
             transaction=ynab_tran,

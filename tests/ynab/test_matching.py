@@ -90,10 +90,8 @@ def run():
             patch("ynamazon.main.update_ynab_transaction") as update,
             patch("ynamazon.main.settings.use_ai_categorization", False),
         ):
-            get_ynab.return_value = (
-                TempYnabTransactions(root=ynab_trans),
-                Mock(id="payee-processed"),
-            )
+            get_ynab.return_value = TempYnabTransactions(root=ynab_trans)
+            retriever.return_value.transaction_days = 31
             retriever.return_value.get_amazon_transactions.return_value = amazon_trans
 
             process_transactions(ynab_config=Mock(), budget_id="budget")
@@ -111,7 +109,7 @@ def test_first_amazon_transaction_can_be_matched(run):
     assert result.build_memo.call_args.args[1] is first
     result.update.assert_called_once()
     assert result.update.call_args.kwargs["memo"] == f"memo for {id(first)}"
-    assert result.update.call_args.kwargs["payee_id"] == "payee-processed"
+    assert result.update.call_args.kwargs["approved"] is True
 
 
 def test_matched_amazon_transaction_is_used_only_once(run):

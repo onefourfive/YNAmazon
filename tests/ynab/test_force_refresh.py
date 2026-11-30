@@ -29,7 +29,8 @@ def test_process_transactions_passes_force_refresh_to_retriever(date_range):
         patch("ynamazon.main.get_ynab_transactions") as get_ynab,
         patch("ynamazon.main.AmazonTransactionRetriever") as retriever,
     ):
-        get_ynab.return_value = (TempYnabTransactions(root=[]), Mock(id="payee-processed"))
+        get_ynab.return_value = TempYnabTransactions(root=[])
+        retriever.return_value.transaction_days = 31
         retriever.return_value.get_amazon_transactions.return_value = []
         process_transactions(
             ynab_config=Mock(), budget_id="budget", force_refresh_amazon=True, date_range=date_range

@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterable
 from datetime import date
 from decimal import Decimal
@@ -18,7 +19,6 @@ from ynab.models.put_transaction_wrapper import PutTransactionWrapper
 from ynab.models.save_sub_transaction import SaveSubTransaction
 
 from ynamazon.base import ListRootModel
-from ynamazon.exceptions import YnabSetupError
 from ynamazon.settings import settings
 
 default_configuration = Configuration(access_token=settings.ynab_api_key.get_secret_value())
@@ -57,38 +57,45 @@ class TempYnabTransactions(ListRootModel[TempYnabTransaction]):
         return cls(root=temp_transactions)
 
     @classmethod
-    def get_by_payee(
+    def get_by_budget(
         cls,
-        payee: Payee,
         *,
         configuration: Configuration,
         budget_id: str,
         since_date: date | None = None,
         type: str | None = None,
     ) -> "TempYnabTransactions":
+        """Returns a budget's transactions that aren't deleted or already split."""
         with ApiClient(configuration=configuration) as api_client:
-            response = TransactionsApi(api_client).get_transactions_by_payee(
+            response = TransactionsApi(api_client).get_transactions(
                 budget_id=budget_id,
-                payee_id=payee.id,
                 since_date=since_date,
                 type=type,
             )
 
-        return cls.from_hybrid(response.data.transactions)
+        # An existing split can't be edited through the API
+        details = [t for t in response.data.transactions if not t.deleted and not t.subtransactions]
+        return cls(
+            root=[
+                TempYnabTransaction.model_validate(
+                    {**t.model_dump(exclude={"subtransactions"}), "type": "transaction"}
+                )
+                for t in details
+            ]
+        )
 
 
-class Payees(ListRootModel[Payee]):
-    @classmethod
-    def get_by_budget(cls, *, configuration: Configuration, budget_id: str) -> "Payees":
-        with ApiClient(configuration=configuration) as api_client:
-            response = PayeesApi(api_client).get_payees(budget_id=budget_id)
-        return cls.model_validate(response.data.payees)
+def is_amazon_charge(transaction: HybridTransaction) -> bool:
+    """Returns True if a transaction looks like a charge for an Amazon order.
 
-    def get_named_payee(self, name: str) -> Payee | None:
-        for payee in self.root:
-            if payee.name == name:
-                return payee
-        return None
+    The bank's original import string is checked, since YNAB's payee can be renamed; a transaction entered
+    by hand has none, so its payee name is checked instead.
+    """
+    text = transaction.import_payee_name_original or transaction.payee_name or ""
+    matches = any(re.search(p, text, re.IGNORECASE) for p in settings.amazon_import_patterns)
+    return matches and not any(
+        re.search(p, text, re.IGNORECASE) for p in settings.amazon_import_exclude_patterns
+    )
 
 
 def get_payees_by_budget(
@@ -142,140 +149,32 @@ def get_ynab_transactions(
     configuration: Union[Configuration, None] = None,
     budget_id: Union[str, None] = None,
     since_date: Union[date, None] = None,
-    include_approved: bool = False,
-    approved_since: Union[date, None] = None,
-) -> tuple[TempYnabTransactions, "Payee"]:
-    """Returns a tuple of YNAB transactions and the payee.
+    uncategorized: bool = False,
+) -> TempYnabTransactions:
+    """Returns the Amazon order charges in YNAB that need processing, oldest first.
 
     Args:
         configuration (Configuration | None): The YNAB API configuration.
         budget_id (str | None): The budget ID.
         since_date (date | None): Only include transactions on or after this date.
-        include_approved (bool): Include approved transactions, not just unapproved ones.
-        approved_since (date | None): With `include_approved`, only include approved transactions on or after
-            this date.
+        uncategorized (bool): Return uncategorized transactions, approved or not, instead of unapproved ones.
 
     Returns:
-        tuple[list[HybridTransaction], Payee] | None: A tuple of YNAB transactions and the payee.
-
-    Raises:
-        YnabSetupError: If the payees are not found in YNAB.
+        TempYnabTransactions: The matching transactions.
     """
     configuration = configuration or default_configuration
     budget_id = budget_id or my_budget_id.get_secret_value()
 
-    amazon_needs_memo_payee, amazon_with_memo_payee = get_amazon_payees(
-        configuration=configuration, budget_id=budget_id
-    )
-
-    ynab_transactions = TempYnabTransactions.get_by_payee(
-        amazon_needs_memo_payee,
+    ynab_transactions = TempYnabTransactions.get_by_budget(
         configuration=configuration,
         budget_id=budget_id,
         since_date=since_date,
+        type="uncategorized" if uncategorized else "unapproved",
     )
+    ynab_transactions.filter(is_amazon_charge)
+    ynab_transactions.root.sort(key=lambda t: t.var_date)
 
-    drop_approved(
-        ynab_transactions, include_approved=include_approved, approved_since=approved_since
-    )
-
-    return ynab_transactions, amazon_with_memo_payee
-
-
-def drop_approved(
-    transactions: TempYnabTransactions,
-    *,
-    include_approved: bool,
-    approved_since: Union[date, None] = None,
-) -> int:
-    """Removes the approved transactions that shouldn't be processed.
-
-    Unapproved transactions are always kept. Approved ones are kept only with `include_approved`, and then only
-    from `approved_since` on when it's given.
-
-    Returns:
-        int: How many transactions were removed.
-    """
-
-    def keep(transaction: TempYnabTransaction) -> bool:
-        if not transaction.approved:
-            return True
-        return include_approved and (
-            approved_since is None or transaction.var_date >= approved_since
-        )
-
-    count = len(transactions)
-    transactions.filter(keep)
-    return count - len(transactions)
-
-
-def get_amazon_payees(configuration: Configuration, budget_id: str) -> tuple[Payee, Payee]:
-    """Returns the "needs memo" and "processing completed" Amazon payees.
-
-    Raises:
-        YnabSetupError: If the payees are not found in YNAB.
-    """
-    payees = Payees.get_by_budget(configuration=configuration, budget_id=budget_id)
-
-    rprint("Finding payees...")
-    amazon_needs_memo_payee = payees.get_named_payee(settings.ynab_payee_name_to_be_processed)
-    amazon_with_memo_payee = payees.get_named_payee(settings.ynab_payee_name_processing_completed)
-    if amazon_needs_memo_payee is None:
-        raise YnabSetupError(
-            f"Payee '{settings.ynab_payee_name_to_be_processed}' not found in YNAB."
-        )
-    if amazon_with_memo_payee is None:
-        raise YnabSetupError(
-            f"Payee '{settings.ynab_payee_name_processing_completed}' not found in YNAB."
-        )
-
-    return amazon_needs_memo_payee, amazon_with_memo_payee
-
-
-def get_uncategorized_ynab_transactions(
-    configuration: Union[Configuration, None] = None,
-    budget_id: Union[str, None] = None,
-    since_date: Union[date, None] = None,
-) -> tuple[TempYnabTransactions, "Payee", "Payee"]:
-    """Returns uncategorized transactions for both Amazon payees, oldest first.
-
-    This covers transactions still waiting for a memo and ones whose memo was already processed.
-
-    Args:
-        configuration (Configuration | None): The YNAB API configuration.
-        budget_id (str | None): The budget ID.
-        since_date (date | None): Only include transactions on or after this date.
-
-    Returns:
-        tuple[TempYnabTransactions, Payee, Payee]: The transactions, the "needs memo" payee, and the
-            "processing completed" payee.
-
-    Raises:
-        YnabSetupError: If the payees are not found in YNAB.
-    """
-    configuration = configuration or default_configuration
-    budget_id = budget_id or my_budget_id.get_secret_value()
-
-    amazon_needs_memo_payee, amazon_with_memo_payee = get_amazon_payees(
-        configuration=configuration, budget_id=budget_id
-    )
-
-    transactions: list[TempYnabTransaction] = []
-    for payee in (amazon_needs_memo_payee, amazon_with_memo_payee):
-        transactions.extend(
-            TempYnabTransactions.get_by_payee(
-                payee,
-                configuration=configuration,
-                budget_id=budget_id,
-                since_date=since_date,
-                type="uncategorized",
-            )
-        )
-
-    transactions = [t for t in transactions if not t.deleted]
-    transactions.sort(key=lambda t: t.var_date)
-
-    return TempYnabTransactions(root=transactions), amazon_needs_memo_payee, amazon_with_memo_payee
+    return ynab_transactions
 
 
 def update_ynab_transaction(
@@ -286,8 +185,9 @@ def update_ynab_transaction(
     budget_id: Union[str, None] = None,
     category_id: Union[str, None] = None,
     subtransactions: Union[list[SaveSubTransaction], None] = None,
+    approved: Union[bool, None] = None,
 ) -> None:
-    """Updates a YNAB transaction with the given memo, payee ID, and category or split.
+    """Updates a YNAB transaction with the given memo, payee ID, category or split, and approval.
 
     Only the fields that are passed are changed.
 
@@ -299,6 +199,7 @@ def update_ynab_transaction(
         budget_id (str | None): The budget ID.
         category_id (str | None): The category ID to set.
         subtransactions (list[SaveSubTransaction] | None): Subtransactions that turn the transaction into a split.
+        approved (bool | None): Whether the transaction is approved.
     """
     configuration = configuration or default_configuration
     budget_id = budget_id or my_budget_id.get_secret_value()
@@ -316,6 +217,8 @@ def update_ynab_transaction(
         data.transaction.subtransactions = subtransactions
     elif category_id is not None:
         data.transaction.category_id = category_id
+    if approved is not None:
+        data.transaction.approved = approved
 
     with ApiClient(configuration=configuration) as api_client:
         _ = TransactionsApi(api_client=api_client).update_transaction(
@@ -428,7 +331,7 @@ def markdown_formatted_link(title: str, url: Union[str, AnyUrl]) -> str:
 
 
 if __name__ == "__main__":
-    ynab_transactions, _ = get_ynab_transactions()
+    ynab_transactions = get_ynab_transactions()
     if not ynab_transactions:
         rprint("[bold red]No transactions found.[/]")
         exit(1)
